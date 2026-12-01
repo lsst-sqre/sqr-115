@@ -18,7 +18,7 @@ The service consists of:
 - Arq workers that perform asynchronous enrichment jobs for Prompt Publication visits;
 - Quix stream-processing workers that consume Telemetry streams from Sasquatch, apply transformations and write telemetry summary tables to ObsDB;
 - ObsDB a PostgreSQL database that stores both durable job state and the generated metadata products;
-- ObsForge TAP server.
+- ObsDB TAP server.
 
 ObsForge integrates with:
 
@@ -34,15 +34,15 @@ ObsForge integrates with:
 ObsForge produces several metadata products, including:
 
 - An ObsCore table for IVOA-compliant services
-- A Visit summary table
+- Visit and VisitDetector summary tables
 - Telemetry summary tables
 
 These products are stored in ObsDB and exposed to users through TAP, the IVOA standard protocol for accessing astronomical data.
 
 
 The following diagram illustrates the architecture and data flow of ObsForge, showing the interactions between the Prompt Publication service, ObsForge components, the Prompt Butler and Sasquatch.
-The arq workers populate the ObsCore and visit tables, while Quix stream-processing workers populate the telemetry summary tables.
-Visit and telemetry association enables telemetry data to be linked to the corresponding visit. 
+The arq workers populate the ObsCore, Visit, and VisitDetector tables, while Quix stream-processing workers populate telemetry tables.
+The planned Visit and telemetry association will link telemetry data to the corresponding Visit.
 
 .. mermaid::
    :caption: ObsForge architecture and data flow.
@@ -51,7 +51,7 @@ Visit and telemetry association enables telemetry data to be linked to the corre
       Prompt["Prompt<br/>Publication<br/>service"]
       Butler[("Prompt Butler")]
       Sasquatch[("Sasquatch")]
-      TAP["ObsForge TAP"]
+      TAP["ObsDB TAP"]
 
       subgraph ObsForge["ObsForge"]
          API["FastAPI<br/>/register"]
@@ -64,6 +64,7 @@ Visit and telemetry association enables telemetry data to be linked to the corre
          Jobs[("Enrichment<br/>Job")]
          ObsCore[("ObsCore")]
          Visit[("Visit<br/>summary")]
+         VisitDetector[("VisitDetector<br/>summary")]
          Telemetry[("Telemetry<br/>summary")]
       end
 
@@ -77,12 +78,14 @@ Visit and telemetry association enables telemetry data to be linked to the corre
       Worker -.->|"Retrieve visit metadata"| Butler
       StreamProcessor -.->|"Retrieve telemetry streams"| Sasquatch
 
-      Worker -->|"Insert ObsCore rows"| ObsCore
-      Worker -->|"Insert visit rows"| Visit
+      Worker -->|"Atomic upsert"| ObsCore
+      Worker -->|"Atomic upsert"| Visit
+      Worker -->|"Atomic upsert"| VisitDetector
       StreamProcessor -->|"Process telemetry streams"| Telemetry
 
       ObsCore --> TAP
       Visit --> TAP
+      VisitDetector --> TAP
       Telemetry --> TAP
 
       classDef big font-size:22px;
@@ -95,41 +98,38 @@ Visit and telemetry association enables telemetry data to be linked to the corre
       class TAP medium;
 
 
-A simplified diagram of the ObsDB data model is shown below, illustrating the relationships between enrichment jobs, visits, ObsCore, and telemetry tables. 
-All metadata products can be joined through ``visit_id``.
+A simplified diagram of the implemented enrichment-output data model is shown below.
+VisitDetector records belong to a Visit.
+The enrichment job and ObsCore records are not linked to Visit with database relationships in the current implementation.
+Visit association for telemetry is planned Phase 2 work and is described separately below.
 
 .. mermaid::
    :caption: Simplified diagram of the ObsDB data model
 
    erDiagram
-      enrichment_job ||--o{ Visit : creates
       Visit ||--o{ VisitDetector : has
-      Visit ||--o{ Telemetry : has
-      Visit ||--o{ ObsCore : has
 
       enrichment_job {
           int id PK
+          string instrument
+          bigint visit
       }
 
       Visit {
-          int id PK
-          string visit
-          int job_id FK
+          string instrument PK
+          bigint visitId PK
+          bigint visit
       }
 
       VisitDetector {
-          string detector PK
-          int visit_id FK
-      }
-
-      Telemetry {
-          timestamptz timestamp PK
-          int visit_id FK
+          string instrument PK,FK
+          bigint visitId PK,FK
+          bigint detectorId PK
+          bigint detector
       }
 
       ObsCore {
-          string id PK
-          int visit_id FK
+          string obs_id PK
       }
 
 
@@ -137,21 +137,22 @@ All metadata products can be joined through ``visit_id``.
 Implementation phases
 =====================
 
-The service will be implemented in two phases:
+The service design is divided into two phases:
 
-Phase 1: Enrichment workflow and ObsCore
-----------------------------------------
+Phase 1: Enrichment workflow and observation metadata
+-----------------------------------------------------
 
-Phase 1 implements the enrichment workflow and populates the ObsCore table exposed through TAP for IVOA-compliant services.
+Phase 1 implements the enrichment workflow and populates the ObsCore, Visit, and VisitDetector tables exposed through TAP.
 
-The enrichment workflow incrementally populates ObsCore as Prompt Processing visits are registered in ObsForge. 
-Visit registration enqueues an arq job that retrieves the corresponding ObsCore rows from the Butler, inserts those rows into ObsDB, and records job completion or failure.
+The enrichment workflow incrementally populates all three tables as Prompt Processing visits are registered in ObsForge.
+Visit registration enqueues an arq job that retrieves the corresponding ObsCore, Visit, and VisitDetector records from the Butler, writes those outputs atomically to ObsDB, and records job completion or failure.
 
-Phase 2: Summarized Visit and Observatory telemetry tables
-----------------------------------------------------------
+Phase 2: Observatory telemetry ingestion and association
+--------------------------------------------------------
 
-Phase 2 populates Visit and Observatory telemetry summary tables in ObsDB and exposes them through TAP.
-A dedicated schema design will be used to avoid excessively wide tables.
+Phase 2 ingests Observatory telemetry into ObsDB and exposes telemetry products through TAP.
+The Quix-to-PostgreSQL ingestion framework and the initial ``scheduler.observatory_state`` pipeline are implemented.
+Associating telemetry records with Visit rows remains planned work.
 
 Enrichment Workflow design
 ==========================
@@ -162,7 +163,7 @@ Visit registration
 The ObsForge enrichment workflow operates on Prompt Processing visits.
 When a visit is released, the Prompt Publication service sends a notification to ObsForge, which triggers the enrichment workflow.
 
-The notification payload contains enough information to identify a visit and query the relevant metadata from the Butler and the EFD:
+The notification payload contains enough information to identify a Visit, query the relevant metadata from the Butler, and support future telemetry association:
 
 .. code-block:: json
 
@@ -200,8 +201,8 @@ The notification payload contains enough information to identify a visit and que
 
 - the ``instrument`` name and ``visit`` pair uniquely identify an observation in ObsForge.
 - ``day_obs`` is included to support basic operational lookup.
-- ``datasets`` is a list of dataset types and IDs (UUIDs) to query the Butler. ``visit_image``, ``visit_table``, and ``visit_detector_table`` are the first supported dataset types; in the future, the notification payload may include others. 
-- the visit ``timespan`` is provided to support the visit and telemetry association step in ObsForge.
+- ``datasets`` is a list of dataset types and IDs (UUIDs) to query the Butler. ``visit_image``, ``visit_table``, and ``visit_detector_table`` are the first supported dataset types; in the future, the notification payload may include others.
+- the Visit ``timespan`` is provided to support the planned Visit and telemetry association step in ObsForge.
 
 
 Job queue design
@@ -220,7 +221,7 @@ This separation is intentional:
 The ``enrichment_job`` table
 ----------------------------
 
-ObsForge PostreSQL ``enrichment_job`` table records enough metadata to support retries, idempotent upserts, and operational debugging.
+The ObsForge PostgreSQL ``enrichment_job`` table records enough metadata to support retries, idempotent upserts, and operational debugging.
 
 This table is intentionally ObsForge-specific even though its phase vocabulary follows a subset of IVOA UWS execution phases:
 
@@ -321,8 +322,8 @@ Observation registration follows this sequence:
 
 The worker process is a separate arq worker configured with ``WorkerSettings``.
 Its settings include the ``run_enrichment`` function, Redis settings, queue name, maximum retry count, startup hook, shutdown hook, and arq job-abort support.
-On startup, the worker configures logging, initializes Safir's database-session dependency, and builds shared ObsCore enrichment resources from runtime configuration.
-On shutdown, the worker closes the database-session dependency and removes the shared ObsCore resources from the worker context.
+On startup, the worker configures logging, initializes Safir's database-session dependency, and builds shared Butler and ObsCore-exporter resources from runtime configuration.
+On shutdown, the worker closes the database-session dependency and removes those shared enrichment resources from the worker context.
 
 ``run_enrichment`` receives the arq worker context and the durable ``job_id``.
 It creates an ``EnrichmentJobService`` backed by ``EnrichmentJobStore`` and then:
@@ -332,11 +333,19 @@ It creates an ``EnrichmentJobService`` backed by ``EnrichmentJobStore`` and then
 #. marks the durable job ``COMPLETED`` if enrichment succeeds;
 #. marks the durable job ``ERROR`` with an error code and message if enrichment fails permanently, retries are exhausted, or the arq job is cancelled.
 
-``enrich_visit`` is the worker hook that performs the ObsCore integration.
-It loads the stored ``registration_payload`` for the durable job, validates it as ``VisitRegistration``, builds a ``DaxObsCoreAdapter`` from the worker context, and retrieves ObsCore records for matching datasets.
-Matching datasets are registration payload entries with ``dataset_type`` set to ``visit_image``.
-The adapter constrains ``lsst.dax.obscore`` by the dataset UUIDs from those entries and returns ``ObsCoreUpsert`` records.
-The worker then upserts each record into the ``ivoa.ObsCore`` table through ``ObsCoreService`` and ``ObsCoreStore``.
+``enrich_visit`` is the worker hook that retrieves and persists the ObsCore, Visit, and VisitDetector outputs.
+It loads the stored ``registration_payload`` for the durable job, validates it as ``VisitRegistration``, and builds both ``DaxObsCoreAdapter`` and ``ButlerAdapter`` from the worker context.
+The ObsCore adapter selects the registered ``visit_image`` UUIDs and constrains ``lsst.dax.obscore`` to those datasets.
+
+The Butler adapter requires exactly one ``visit_table`` UUID and one ``visit_detector_table`` UUID in the registration payload.
+It creates a Butler from the worker's labeled Butler factory, resolves each UUID with ``get_dataset``, verifies the expected dataset type and instrument, and loads the corresponding Astropy table with ``get``.
+The adapter selects the row in ``visit_table`` whose ``visitId`` matches the registered visit and all matching rows in ``visit_detector_table``.
+A missing or duplicate registration, unresolved UUID, dataset-type or instrument mismatch, invalid table, missing Visit row, or missing VisitDetector rows is a permanent validation error.
+Those errors propagate to ``run_enrichment``, which records the durable job as ``ERROR`` with the exception class and diagnostic message.
+
+After validation, ``EnrichmentOutputStore`` upserts the Visit row, its VisitDetector rows, and all ObsCore rows in one retryable database transaction.
+The operation uses the stores' caller-owned transaction methods, so a failure in any output group rolls back all three groups.
+The durable job phase is updated in separate transactions: it becomes ``COMPLETED`` after the output transaction commits, or ``ERROR`` if enrichment fails permanently or exhausts its retries.
 
 
 .. rst-class:: technote-wide-content mermaid-wide-content
@@ -351,9 +360,11 @@ The worker then upserts each record into the ``ivoa.ObsCore`` table through ``Ob
       participant Service as EnrichmentJobService
       participant Store as EnrichmentJobStore
       participant Hook as enrich_visit
-      participant Adapter as DaxObsCoreAdapter
+      participant ObsAdapter as DaxObsCoreAdapter
+      participant VisitAdapter as ButlerAdapter
       participant Butler as Prompt Butler
-      participant ObsCore as ObsCore storage
+      participant Output as EnrichmentOutputStore
+      participant ObsDB as ObsDB
 
       Arq->>Task: run_enrichment(ctx, job_id)
       Task->>Service: Create service backed by EnrichmentJobStore
@@ -364,12 +375,19 @@ The worker then upserts each record into the ``ivoa.ObsCore`` table through ``Ob
       Task->>Hook: enrich_visit(job_id, session, ctx)
       Hook->>Store: Load durable job
       Store-->>Hook: registration_payload
-      Hook->>Adapter: iter_visit_records(registration)
-      Adapter->>Butler: Query visit_image UUIDs
-      Butler-->>Adapter: ObsCore source records
-      Adapter-->>Hook: ObsCoreUpsert records
-      Hook->>ObsCore: Upsert ObsCore records
-      ObsCore-->>Hook: Rows inserted or updated
+      Hook->>ObsAdapter: iter_visit_records(registration)
+      ObsAdapter->>Butler: Query visit_image UUIDs
+      Butler-->>ObsAdapter: ObsCore source records
+      ObsAdapter-->>Hook: ObsCoreUpsert records
+      Hook->>VisitAdapter: fetch_visit_records(registration)
+      VisitAdapter->>Butler: Resolve and load table UUIDs
+      Butler-->>VisitAdapter: Astropy tables
+      VisitAdapter-->>Hook: VisitUpsert and VisitDetectorUpsert records
+      Note over Hook,VisitAdapter: Validate all records before writing
+      Hook->>Output: write(Visit, VisitDetector, ObsCore)
+      Output->>ObsDB: Atomic upsert transaction
+      ObsDB-->>Output: Commit all output rows
+      Output-->>Hook: Write complete
       Hook-->>Task: Enrichment complete
 
       alt Enrichment succeeds
@@ -385,7 +403,8 @@ The worker then upserts each record into the ``ivoa.ObsCore`` table through ``Ob
       end
 
 
-ObsForge relies on arq's built-in job retry mechanism to handle transient errors such as network timeouts when fetching metadata from external systems.
+``run_enrichment`` supports arq's explicit ``Retry`` signal for failures classified as transient by an enrichment component.
+Other exceptions are treated as permanent and immediately recorded as ``ERROR``.
 The durable job remains ``EXECUTING`` while arq owns the retry sequence, unless a later attempt succeeds and marks it ``COMPLETED`` or the final attempt fails and marks it ``ERROR``.
 The worker compares arq's ``job_try`` value in the worker context with the configured enrichment retry limit.
 If the retryable failure happens before the final configured attempt, ``run_enrichment`` re-raises arq's ``Retry`` exception so that arq can schedule the next attempt.
@@ -406,8 +425,8 @@ The external API is mounted at the configured ``path_prefix``, which defaults to
 
 External API endpoints
 ----------------------
+These endpoints use a new scope, ``write:obsforge``, to control access to the registration and job management endpoints.
 
-These endpoints will use a new scope, ``write:obsforge``, to control access to the registration and job management endpoints.
 
 .. list-table:: External API routes
    :header-rows: 1
@@ -462,6 +481,14 @@ The response body has the following shape:
             {
                "dataset_type": "visit_image",
                "id": "019ba0a6-0173-765f-bf27-56884ff9342a"
+            },
+            {
+               "dataset_type": "visit_table",
+               "id": "01a1b340-154e-7fce-b26c-b671f660788f"
+            },
+            {
+               "dataset_type": "visit_detector_table",
+               "id": "01a1b340-154e-7fce-b26c-b671f6607890"
             }
          ],
          "timespan": {
@@ -571,23 +598,40 @@ The enrichment workflow uses the ObsCore adapter to retrieve ObsCore records fro
 The ``ObscoreExporter.iter_records()`` method was added to ``lsst.dax.obscore`` as a public interface to iterate over ObsCore records as Python objects.
 
 ObsForge uses the ``prompt.yaml`` configuration to build an ``ObscoreExporter`` instance in the worker context.
-For a given observation, ObsForge selects ``visit_image`` datasets from the registration payload and uses the dataset IDs to constraint the Butler query.
+For a given observation, ObsForge selects ``visit_image`` datasets from the registration payload and uses their UUIDs to constrain the Butler query.
 
-ObsForge also overrides the following configuration defaults in the ObsCore adapter:
+ObsForge applies the following query-specific changes to a deep copy of the exporter configuration:
 
-- Change the ``obs_id`` formatter to use the dataset UUIDs and use this column as primary key for the ``ivoa.ObsCore`` table.
-- Add the ``visit_id`` extra column and use it as foreign key to make it easier to join ObsCore rows with the ObsDB ``visits`` table. 
-- drop ``lsst_tract`` and ``lsst_patch`` extra columns since ``tract`` and ``patch`` are coadd concepts and are not part of the ``visit_image`` data ID in the Butler.
-- drop ``lsst_visit``, ``lsst_band``, and ``lsst_filter`` extra columns since they are redundant with  ``visit_id``, ``band`` and ``physical_filter`` columns in the ObsDB ``visits`` table.
+- Select only the ``visit_image`` dataset type.
+- Set its ``obs_id`` formatter to ``{id}``, using the globally unique Butler dataset UUID as the primary key of the ``ivoa.ObsCore`` table.
+- Add a dataset-ID constraint containing only the matching UUIDs from the registration payload.
+
+The resulting records retain the Rubin extra columns produced by the exporter, including ``lsst_visit``, ``lsst_detector``, ``lsst_filter``, ``lsst_band``, ``lsst_patch``, and ``lsst_tract``.
+The current design does not define a database relationship or logical join between ObsCore and Visit.
 
 The ObsCore adapter is hooked in the worker's ``enrich_visit()`` function.
 
 The Visit and VisitDetector tables
 ==================================
 
-The ObsDB ``Visit`` and ``VisitDetector`` tables source of truth are the ``visit_table`` and ``visit_detector_table`` butler datasets made available to ObsForge through the ``prompt`` butler via the Prompt Publication service.
+The ObsDB Visit and VisitDetector tables use the ``visit_table`` and ``visit_detector_table`` Butler datasets as their ingestion sources.
+Prompt Publication includes the UUID of each dataset in the Visit registration payload, and ``ButlerAdapter`` loads those exact datasets from the configured ``prompt`` Butler repository.
 
-The public-facing schemas of the ``Visit`` and ``VisitDetector`` tables are derived from SDM schemas for Data Preview 2 which also define the structure of the corresponding butler datasets.
+The columns documented below are the public schemas exposed to users through TAP.
+They are derived from the Data Preview 2 SDM schemas for `Visit <https://sdm-schemas.lsst.io/dp2.html#Visit>`_ and `VisitDetector <https://sdm-schemas.lsst.io/dp2.html#VisitDetector>`_, respectively; they are not intended to enumerate every column present in the Butler source datasets.
+
+.. note::
+   The current ``visit_detector_table`` dataset does not contain three columns defined by the SDM VisitDetector schema:
+
+   - ``wcsCornerMaxOffset``
+   - ``wcsDetectorPointingResidual``
+   - ``wcsVisitPointingResidual``
+
+
+``ButlerAdapter`` validates and converts the selected Astropy rows into ``VisitUpsert`` and ``VisitDetectorUpsert`` records.
+``VisitStore`` and ``VisitDetectorStore`` provide the corresponding PostgreSQL upserts and identity-based reads, while ``VisitService`` and ``VisitDetectorService`` expose those operations to application code.
+Detector batch upserts preserve input ordering and reject duplicate identities before issuing SQL.
+During enrichment, ``EnrichmentOutputStore`` invokes the stores' transaction-aware methods so Visit, VisitDetector, and ObsCore outputs commit or roll back together.
 
 .. csv-table:: Visit table columns
    :file: ./visit_columns.csv
@@ -721,7 +765,7 @@ An example of a stream-processing pipeline is shown below:
    :caption: Stream-processing pipeline example
    
    flowchart TD
-    A["Sasquatch</br>lsst.sal.Scheduler.observatoryState"]
+    A["Sasquatch<br/>summit.lsst.sal.Scheduler.observatoryState"]
     B["Quix AvroDeserializer"]
     C["Schema Registry"]
     D["Quix PostgreSQLSink"]
@@ -742,7 +786,7 @@ The YAML pipeline definition for this example would be:
    consumer_group: obsforge-scheduler-observatory-state-v1
 
    source:
-     topic: lsst.sal.Scheduler.observatoryState
+     topic: summit.lsst.sal.Scheduler.observatoryState
 
    sink:
      schema: scheduler
@@ -779,7 +823,7 @@ Scaling
 
 The default scaling unit is one process per pipeline, which can be replicated to increase throughput.
 Each pipeline has a consumer group; replicas of that pipeline share the group and can process partitions in parallel, while unrelated pipelines use different groups.
-Changing a consumer-group identifier cause records to be consumed again.
+Changing a consumer-group identifier causes records to be consumed again.
 
 Each PostgreSQL sink instance and pipeline replica owns a database connection in addition to the API and worker pools.
 PostgreSQL will likely become the limiting resource before Kafka for high-volume telemetry.
@@ -787,7 +831,7 @@ PostgreSQL will likely become the limiting resource before Kafka for high-volume
 Failure behavior
 ^^^^^^^^^^^^^^^^
 
-Changes in the target schema requires a corresponding SQLAlchemy change and Alembic migration before the updated pipeline is deployed.  
+Changes in the target schema require a corresponding SQLAlchemy change and Alembic migration before the updated pipeline is deployed.
 
 Removed required fields and incompatible type changes fail visibly at the sink rather than silently mutating the table.  
 CI should load every pipeline definition, validate its sink target against SQLAlchemy metadata before production deployment.
@@ -796,9 +840,11 @@ CI should load every pipeline definition, validate its sink target against SQLAl
 Visit and Telemetry association
 -------------------------------
 
-The enrichment workers populate the Visit table, while Quix stream-processing workerss populate the telemetry summary tables.
+The enrichment workers populate the Visit table, while Quix stream-processing workers populate telemetry tables.
+The Quix ingestion framework and the initial ``scheduler.observatory_state`` pipeline are implemented.
+The Visit association described in this section is planned and is not implemented by the current enrichment or stream-processing workflows.
 
-Each telemetry table has a timestamp column and a ``visit_id`` column that is initially NULL.
+The proposed association schema gives each telemetry table a timestamp and a nullable Visit reference.
 
 Telemetry rows represent individual measurements or aggregation windows, and their timestamps are used to determine the visit association.
 We assume that aggregation windows are shorter than the typical visit timespan, ensuring that they can be fully contained within a single visit for association.
@@ -824,18 +870,18 @@ We envision two mechanisms for visit association:
 
 The periodic reconciliation step should also include monitoring for unmatched older telemetry and association lag. 
 
-The visit association step updates the ``visit_id`` column in the telemetry tables based on the visit time span.
+The proposed Visit association step updates the Visit reference in telemetry tables based on the Visit time span.
 
 .. code:: sql
 
    UPDATE telemetry
    SET visit_id = :visit_id
-   FROM visit
+   FROM Visit
    WHERE telemetry.visit_id IS NULL
-     AND telemetry.timestamp >= visit.start_time
-     AND telemetry.timestamp < visit.end_time;
+     AND telemetry.timestamp >= Visit.start_time
+     AND telemetry.timestamp < Visit.end_time;
 
-This SQL is implemented in a ``TelemetryAssociationStore`` and orchestrated in a ``TelemetryAssociationService`` in ObsForge.
+A future ``TelemetryAssociationStore`` and ``TelemetryAssociationService`` can implement this operation after the association schema and time-scale handling are finalized.
 
 
 Appendix A: Atomic phase transitions
@@ -843,8 +889,8 @@ Appendix A: Atomic phase transitions
 
 Job phase transitions are triggered by the registration handler and the worker code, and are subject to the following workflow rules:
 
-- Update ``PENDING -> QUEUED`` after first-time registration; for ``QUEUED``, return the current job unchanged; reject ``EXECUTING`` and ``COMPLETED``.
-- Update ``ERROR -> QUEUED`` when duplicate registration is used as a user-facing retry. This transition stores the new ``arq_job_id``, clears ``error_code`` and ``error_message``, clears ``started_at`` and ``completed_at``, and updates ``updated_at``.
+- Update ``PENDING -> QUEUED`` after first-time registration. Repeated or late ``mark_queued`` calls return ``QUEUED``, ``EXECUTING``, ``COMPLETED``, or ``ERROR`` jobs unchanged so they cannot regress active or terminal work.
+- Update ``ERROR -> QUEUED`` when duplicate registration is used as a user-facing retry. Registration refreshes the stored payload and ``day_obs``, clears the old ``arq_job_id`` and failure timestamps, and then stores the new ``arq_job_id`` after enqueueing.
 - Update ``PENDING | QUEUED -> EXECUTING``; return unchanged if already ``EXECUTING``; reject ``COMPLETED`` and ``ERROR``.
 - Update ``EXECUTING -> COMPLETED``; return unchanged if already ``COMPLETED``; reject all other phases.
 - Update ``PENDING | QUEUED | EXECUTING -> ERROR``; return unchanged if already ``ERROR``; reject ``COMPLETED``.
@@ -852,7 +898,7 @@ Job phase transitions are triggered by the registration handler and the worker c
 Instead of reading the Job current phase in the service layer and updating the Job phase in the storage layer in separate transactions,
 it is safer to implement atomic phase transitions in the storage layer to avoid race conditions, while keeping the service layer thin.
 
-This can be implemented with a conditional ``UPDATE`` statement that includes the allowed current phase(s) in the ``WHERE`` clause, and returns the updated row.
+This is implemented with a conditional ``UPDATE`` statement that includes the allowed current phase(s) in the ``WHERE`` clause and returns the updated row.
 
 .. code:: sql
 
@@ -862,10 +908,10 @@ This can be implemented with a conditional ``UPDATE`` statement that includes th
       AND phase IN ('EXECUTING')
    RETURNING ...
 
-The storage layer can centralize this pattern in a private transition helper, such as ``_transition(job_id, requested, allowed_current, idempotent_current, values)``.
+The storage layer centralizes this pattern in ``_transition(job_id, requested, allowed_current, idempotent_current, values)``.
 
-The helper should first attempt the conditional ``UPDATE`` and return the updated row when the current phase matches ``allowed_current``.
-If no row is updated, it should fetch the current job in the same transaction.
+The helper first attempts the conditional ``UPDATE`` and returns the updated row when the current phase matches ``allowed_current``.
+If no row is updated, it fetches the current job in the same transaction.
 
 The ``requested`` argument is the target phase and it is used for diagnostics when the transition is illegal.
 The ``allowed_current`` argument is the set of source phases that may be changed by the SQL update.
@@ -899,14 +945,14 @@ Database session is initialized with ``REPEATABLE READ`` isolation level to ensu
 That is useful for job state machines, duplicate registration handling, and workflow transitions where we want decisions to be based on a stable database view.
 
 The tradeoff is that PostgreSQL may raise serialization/concurrency errors due to transaction conflicts. 
-Safir has the ``@retry_async_transation`` decorator to handle async transaction retries.
+Safir has the ``@retry_async_transaction`` decorator to handle async transaction retries.
 See `Retrying database transactions <https://safir.lsst.io/user-guide/database/retry.html>`_ for more information.
 
 
 Appendix B: The ObsCore data model
 ==================================
 
-This section describe the ObsCore columns as implemented in ObsForge.
+This section describes the ObsCore columns as implemented in ObsForge.
 
 Mandatory ObsCore columns for ObsTAP
 ------------------------------------
@@ -1003,10 +1049,14 @@ Extra columns in the ObsCore table.
    :header-rows: 1
 
 - ``obs_title`` - Brief description of dataset in free format. Formatted like ``"{dataset_type} - {band} - {records[visit].name}-{records[detector].full_name} {records[visit].timespan.begin.utc.isot}Z"``, e.g. ``'visit_image - g - MC_O_20260108_000095-R30_S22 2026-01-09T02:45:51.712950Z'``.
-- ``visit_id`` - Identifier for a specific LSSTCam pointing. E.g. ``2026010800095``. Used as foreign key to join ObsCore rows with the ObsDB ``visits`` table.
-- ``lsst_detector`` - Identifier for CCD within the LSSTCam focal plane". E.g. ``125``
+- ``lsst_visit`` - Identifier for a specific instrument pointing. For example, ``2026010800095``.
+- ``lsst_detector`` - Identifier for a detector within the instrument focal plane. For example, ``125``.
+- ``lsst_filter`` - Physical filter designation.
+- ``lsst_band`` - Abstract filter band designation.
+- ``lsst_patch`` and ``lsst_tract`` - Nullable coadd skymap hierarchy identifiers retained from the exporter schema.
 
 Appendix C: ObsDB Telemetry summary tables
 ==========================================
 
-The schema for the ObsDB Telemetry summary tables will be designed in Phase 2.
+The initial ``scheduler.observatory_state`` telemetry table and its Quix pipeline are implemented.
+Additional ObsDB telemetry summary tables and the Visit association schema remain Phase 2 work.
