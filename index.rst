@@ -326,12 +326,11 @@ On startup, the worker configures logging, initializes Safir's database-session 
 On shutdown, the worker closes the database-session dependency and removes those shared enrichment resources from the worker context.
 
 ``run_enrichment`` receives the arq worker context and the durable ``job_id``.
-It creates an ``EnrichmentJobService`` backed by ``EnrichmentJobStore`` and then:
+It creates an ``EnrichmentJobService`` backed by ``EnrichmentJobStore`` and performs these steps.
 
-#. marks the durable job ``EXECUTING``;
-#. calls ``enrich_visit`` with the durable ``job_id``, database session, and worker context;
-#. marks the durable job ``COMPLETED`` if enrichment succeeds;
-#. marks the durable job ``ERROR`` with an error code and message if enrichment fails permanently, retries are exhausted, or the arq job is cancelled.
+#. Mark the durable job ``EXECUTING``.
+#. Call ``enrich_visit`` with the durable ``job_id``, database session, and worker context to publish the outputs and mark the job ``COMPLETED`` together.
+#. Mark the durable job ``ERROR`` with an error code and message if enrichment fails permanently, retries are exhausted, or the arq job is cancelled.
 
 ``enrich_visit`` is the worker hook that retrieves and persists the ObsCore, Visit, and VisitDetector outputs.
 It loads the stored ``registration_payload`` for the durable job, validates it as ``VisitRegistration``, and builds both ``DaxObsCoreAdapter`` and ``ButlerAdapter`` from the worker context.
@@ -343,9 +342,9 @@ The adapter selects the row in ``visit_table`` whose ``visitId`` matches the reg
 A missing or duplicate registration, unresolved UUID, dataset-type or instrument mismatch, invalid table, missing Visit row, or missing VisitDetector rows is a permanent validation error.
 Those errors propagate to ``run_enrichment``, which records the durable job as ``ERROR`` with the exception class and diagnostic message.
 
-After validation, ``EnrichmentOutputStore`` upserts the Visit row, its VisitDetector rows, and all ObsCore rows in one retryable database transaction.
-The operation uses the stores' caller-owned transaction methods, so a failure in any output group rolls back all three groups.
-The durable job phase is updated in separate transactions: it becomes ``COMPLETED`` after the output transaction commits, or ``ERROR`` if enrichment fails permanently or exhausts its retries.
+After validation, ``EnrichmentJobStore`` starts a retryable PostgreSQL transaction, locks the job row, and verifies that the job is still ``EXECUTING``.
+Within that transaction, ``EnrichmentOutputStore`` upserts the Visit row, its VisitDetector rows, and all ObsCore rows, and ``EnrichmentJobStore`` sets the phase to ``COMPLETED``.
+The output writes and phase transition commit or roll back together.
 
 
 .. rst-class:: technote-wide-content mermaid-wide-content
@@ -384,16 +383,17 @@ The durable job phase is updated in separate transactions: it becomes ``COMPLETE
       Butler-->>VisitAdapter: Astropy tables
       VisitAdapter-->>Hook: VisitUpsert and VisitDetectorUpsert records
       Note over Hook,VisitAdapter: Validate all records before writing
-      Hook->>Output: write(Visit, VisitDetector, ObsCore)
-      Output->>ObsDB: Atomic upsert transaction
-      ObsDB-->>Output: Commit all output rows
-      Output-->>Hook: Write complete
-      Hook-->>Task: Enrichment complete
 
       alt Enrichment succeeds
-         Task->>Service: mark_completed(job_id)
-         Service->>Store: Transition durable job to COMPLETED
-         Store-->>Service: COMPLETED job
+         Hook->>Store: complete_with_outputs(job_id, Visit, VisitDetector, ObsCore)
+         Store->>ObsDB: Begin transaction, lock job row, and verify EXECUTING
+         Store->>Output: write_in_transaction(Visit, VisitDetector, ObsCore)
+         Output->>ObsDB: Upsert enrichment outputs
+         Output-->>Store: Outputs written in the open transaction
+         Store->>ObsDB: Set job phase to COMPLETED
+         Store->>ObsDB: Commit outputs and phase together
+         Store-->>Hook: COMPLETED job
+         Hook-->>Task: COMPLETED job
          Task-->>Arq: Complete arq job
       else Permanent failure, retries exhausted, or arq cancellation
          Task->>Service: mark_failed(job_id, error_code, error_message)
@@ -448,12 +448,16 @@ These endpoints use a new scope, ``write:obsforge``, to control access to the re
      - ``/obsforge/jobs/{job_id}``
      - ``204 No Content`` or ``404 Not Found``
      - Abort an enrichment job that can still be cancelled through arq.
+   * - ``DELETE``
+     - ``/obsforge/jobs/{job_id}?purge=true``
+     - ``204 No Content``, ``409 Conflict``, or ``404 Not Found``
+     - Permanently delete an enrichment job and its visit metadata.
 
 ``POST /obsforge/register``
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 The registration endpoint accepts the ``VisitRegistration`` request body described above and returns a serialized enrichment job.
-The request creates a durable job if the ``instrument`` and ``visit`` pair has not been seen before, or returns the existing job for duplicate registrations.
+The request creates a durable job when PostgreSQL has no job for that ``instrument`` and ``visit`` pair, or returns the existing job for duplicate registrations.
 If the stored job does not already have an arq transport job, ObsForge enqueues ``run_enrichment(job_id)`` and transitions the durable phase to ``QUEUED`` before returning.
 If the stored job is ``ERROR``, ObsForge enqueues a new arq transport job, replaces the stored ``arq_job_id``, clears the previous failure fields, and transitions the durable phase back to ``QUEUED`` before returning.
 
@@ -511,7 +515,7 @@ All fields are included in the job response and some might be ``null`` as applic
 
 The job endpoint returns the same ``SerializedEnrichmentJob`` representation as the registration endpoint.
 The response is based on the durable PostgreSQL job row.
-If the job has an arq transport identifier and Redis still has live metadata for that arq job, the service may overlay transient queue state:
+For active jobs with an arq transport identifier and readable arq data, the service may overlay transient queue state.
 
 - arq ``in_progress`` can be reported as ``EXECUTING`` for a durably ``QUEUED`` job.
 - arq ``complete`` can be reported as ``COMPLETED`` or ``ERROR`` for an otherwise in-flight durable job, depending on the arq result.
@@ -521,9 +525,14 @@ If the job ID is unknown, the endpoint returns ``404 Not Found``.
 ``DELETE /obsforge/jobs/{job_id}``
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-The delete endpoint requests cancellation of the associated arq job.
-When cancellation succeeds, ObsForge marks the durable job ``ERROR`` with ``error_code`` set to ``JobAborted`` and returns ``204 No Content``.
+DELETE requests cancellation of the associated arq job.
+When cancellation succeeds, ObsForge retains the durable job in ``ERROR`` with ``error_code`` set to ``JobAborted`` and returns ``204 No Content``.
 If the durable job is unknown, the job has no arq transport identifier, or arq cannot cancel the transport job, the endpoint returns ``404 Not Found``.
+
+``DELETE /obsforge/jobs/{job_id}?purge=true``
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+With ``?purge=true``, DELETE removes a job in ``COMPLETED`` or ``ERROR`` phase and its visit metadata.
 
 
 The ObsCore table
