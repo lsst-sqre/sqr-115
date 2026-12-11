@@ -6,3 +6,5 @@
 "lsst_band","string","","Abstract filter band designation","meta.id;instr.filter","NOT NULL"
 "lsst_patch","long","","Lower level of the LSST coadd skymap hierarchy","meta.id.part","NULL"
 "lsst_tract","long","","Upper level of the LSST coadd skymap hierarchy","meta.id","NULL"
+"instrument","text","","Butler instrument linked to this observation","meta.id;instr","NULL"
+"visitId","long","","Visit ID linked to this observation","meta.id;obs","NULL"

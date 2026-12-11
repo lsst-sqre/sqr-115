@@ -18,11 +18,11 @@ The service consists of:
 - Arq workers that perform asynchronous enrichment jobs for Prompt Publication visits;
 - Quix stream-processing workers that consume Telemetry streams from Sasquatch, apply transformations and write telemetry summary tables to ObsDB;
 - ObsDB a PostgreSQL database that stores both durable job state and the generated metadata products;
-- ObsDB TAP server.
+- ObsForge TAP server.
 
 ObsForge integrates with:
 
-- The prompt Butler data repository exposed by the Prompt Publication service, which provides visit metadata through dataset types such as ``visit_image``, ``visit_table``, and ``visit_detector_table``.
+- The Prompt Butler repository exposed by the Prompt Publication service, which provides visit metadata through ``visit_image``, ``visit_table``, and ``visit_detector_table`` datasets.
 
 .. note::
 
@@ -41,8 +41,8 @@ These products are stored in ObsDB and exposed to users through TAP, the IVOA st
 
 
 The following diagram illustrates the architecture and data flow of ObsForge, showing the interactions between the Prompt Publication service, ObsForge components, the Prompt Butler and Sasquatch.
-The arq workers populate the ObsCore, Visit, and VisitDetector tables, while Quix stream-processing workers populate telemetry tables.
-The planned Visit and telemetry association will link telemetry data to the corresponding Visit.
+The arq workers populate the ObsCore, Visit, and VisitDetector tables while Quix stream-processing workers populate telemetry tables.
+The Visit and telemetry association will link telemetry data to the corresponding Visit.
 
 .. mermaid::
    :caption: ObsForge architecture and data flow.
@@ -51,7 +51,7 @@ The planned Visit and telemetry association will link telemetry data to the corr
       Prompt["Prompt<br/>Publication<br/>service"]
       Butler[("Prompt Butler")]
       Sasquatch[("Sasquatch")]
-      TAP["ObsDB TAP"]
+      TAP["ObsForge TAP"]
 
       subgraph ObsForge["ObsForge"]
          API["FastAPI<br/>/register"]
@@ -62,10 +62,11 @@ The planned Visit and telemetry association will link telemetry data to the corr
 
       subgraph ObsDB["ObsDB"]
          Jobs[("Enrichment<br/>Job")]
-         ObsCore[("ObsCore")]
-         Visit[("Visit<br/>summary")]
-         VisitDetector[("VisitDetector<br/>summary")]
-         Telemetry[("Telemetry<br/>summary")]
+         Outputs["Enrichment outputs"]
+         ObsCore[("ivoa.ObsCore")]
+         Visit[("Visit")]
+         VisitDetector[("VisitDetector")]
+         Telemetry[("Telemetry<br/>tables")]
       end
 
       Prompt --> API
@@ -78,9 +79,10 @@ The planned Visit and telemetry association will link telemetry data to the corr
       Worker -.->|"Retrieve visit metadata"| Butler
       StreamProcessor -.->|"Retrieve telemetry streams"| Sasquatch
 
-      Worker -->|"Atomic upsert"| ObsCore
-      Worker -->|"Atomic upsert"| Visit
-      Worker -->|"Atomic upsert"| VisitDetector
+      Worker -->|"One PostgreSQL transaction"| Outputs
+      Outputs --> Visit
+      Outputs --> VisitDetector
+      Outputs --> ObsCore
       StreamProcessor -->|"Process telemetry streams"| Telemetry
 
       ObsCore --> TAP
@@ -98,16 +100,18 @@ The planned Visit and telemetry association will link telemetry data to the corr
       class TAP medium;
 
 
-A simplified diagram of the implemented enrichment-output data model is shown below.
-VisitDetector records belong to a Visit.
-The enrichment job and ObsCore records are not linked to Visit with database relationships in the current implementation.
-Visit association for telemetry is planned Phase 2 work and is described separately below.
+A simplified diagram of the ObsDB data model is shown below.
+Enrichment links ObsCore and VisitDetector rows to their corresponding Visit.
+The dashed line shows the planned association for ``scheduler.observatory_state`` and illustrates how future telemetry tables can link to Visit.
+Each Visit can be associated with many telemetry rows, and each telemetry row can reference one Visit through the nullable ``(instrument, visitId)`` pair.
 
 .. mermaid::
    :caption: Simplified diagram of the ObsDB data model
 
    erDiagram
+      enrichment_job |o..o| Visit : "selects during enrichment"
       Visit ||--o{ VisitDetector : has
+      Visit |o--o{ ObsCore : has
 
       enrichment_job {
           int id PK
@@ -130,7 +134,17 @@ Visit association for telemetry is planned Phase 2 work and is described separat
 
       ObsCore {
           string obs_id PK
+          string instrument FK
+          bigint visitId FK
       }
+
+      ObservatoryState["scheduler.observatory_state"] {
+          timestamptz timestamp PK
+          string instrument FK "planned"
+          bigint visitId FK "planned"
+      }
+
+      Visit |o..o{ ObservatoryState : "planned telemetry association"
 
 
 
@@ -199,10 +213,10 @@ The notification payload contains enough information to identify a Visit, query 
      }
    }
 
-- the ``instrument`` name and ``visit`` pair uniquely identify an observation in ObsForge.
+- The ``instrument`` and ``visit`` pair uniquely identify an observation in ObsForge.
 - ``day_obs`` is included to support basic operational lookup.
-- ``datasets`` is a list of dataset types and IDs (UUIDs) to query the Butler. ``visit_image``, ``visit_table``, and ``visit_detector_table`` are the first supported dataset types; in the future, the notification payload may include others.
-- the Visit ``timespan`` is provided to support the planned Visit and telemetry association step in ObsForge.
+- ``datasets`` lists Butler dataset types and UUIDs. Enrichment requires exactly one ``visit_table`` UUID, exactly one ``visit_detector_table`` UUID, and at least one UUID of the ObsCore dataset type configured by ``OBSFORGE_OBSCORE_DATASET_TYPE``. These examples use the final Prompt Publication product, ``visit_image``.
+- The Visit ``timespan`` is provided to support the planned Visit and telemetry association step in ObsForge.
 
 
 Job queue design
@@ -228,7 +242,7 @@ This table is intentionally ObsForge-specific even though its phase vocabulary f
 - ``PENDING``: the observation has been registered in the database but has not yet been queued for execution.
 - ``QUEUED``: the arq job has been queued but a worker has not yet started enrichment.
 - ``EXECUTING``: a worker is actively enriching the observation.
-- ``COMPLETED``: enrichment completed and the output records were inserted.
+- ``COMPLETED``: enrichment completed and the output transaction committed.
 - ``ERROR``: enrichment failed after a permanent error or after retries were exhausted.
 
 This implementation avoids UWS phases that ObsForge does not yet need, such as ``HELD``, ``SUSPENDED``, ``ABORTED``, ``ARCHIVED``, and ``UNKNOWN``.
@@ -272,10 +286,10 @@ Observation registration follows this sequence:
 
 #. The handler validates the Prompt Publication payload and asks ``EnrichmentJobService`` to register the observation.
 #. If the observation is new, the service creates a durable ``PENDING`` job through ``EnrichmentJobStore``.
-#. If the observation already exists in ``PENDING``, ``QUEUED``, ``EXECUTING``, or ``COMPLETED``, the service returns the existing durable job without enqueueing duplicate work.
-#. If the observation already exists in ``ERROR``, the service treats the duplicate registration as a retry request.
-#. For a new ``PENDING`` job or an ``ERROR`` retry, the service enqueues ``run_enrichment(job_id)`` through ``EnrichmentQueueStore``.
-#. The storage layer atomically stores the returned ``arq_job_id`` and transitions the durable phase to ``QUEUED``.
+#. If the observation already exists in ``PENDING``, ``QUEUED``, ``EXECUTING``, or ``COMPLETED``, the storage layer keeps the saved payload.
+#. If the observation already exists in ``ERROR``, the storage layer saves the full submitted payload and ``day_obs``, clears the previous attempt fields, and resets the job to ``QUEUED`` in one transaction. The durable job ID stays the same.
+#. After the database transaction commits, the service enqueues ``run_enrichment(job_id)`` through ``EnrichmentQueueStore`` for a ``PENDING`` or ``QUEUED`` job with no arq ID.
+#. The storage layer records the returned ``arq_job_id`` and sets the durable phase to ``QUEUED`` if the job is still ``PENDING`` or ``QUEUED``.
 #. The handler returns ``202 Accepted`` with a ``Location`` header pointing to ``/obsforge/jobs/{job_id}``.
 
 .. rst-class:: technote-wide-content mermaid-wide-content
@@ -299,23 +313,21 @@ Observation registration follows this sequence:
 
       alt New observation
          Store-->>Service: PENDING job
-         Service->>Queue: enqueue run_enrichment(job_id)
-         Queue-->>Service: arq_job_id
-         Service->>Store: Store arq_job_id and transition to QUEUED
-         Store-->>Service: QUEUED job
-      else Existing job in PENDING, QUEUED, EXECUTING, or COMPLETED
-         Store-->>Service: Existing durable job
-         Note over Service,Queue: Do not enqueue duplicate work
       else Existing job in ERROR
-         Store-->>Service: ERROR job
-         Note over Service: Treat duplicate registration as a retry request
-         Service->>Queue: enqueue run_enrichment(job_id)
-         Queue-->>Service: arq_job_id
-         Service->>Store: Store arq_job_id and transition to QUEUED
-         Store-->>Service: QUEUED job
+         Store->>Store: Replace payload and reset job to QUEUED
+         Store-->>Service: Same job ID, no arq ID
+      else Existing job in another phase
+         Store-->>Service: Existing job with saved payload
       end
 
-      Queue-->>Worker: run_enrichment(job_id)
+      opt PENDING or QUEUED job with no arq ID
+         Service->>Queue: enqueue run_enrichment(job_id)
+         Queue-->>Service: arq_job_id
+         Service->>Store: Record arq ID if still PENDING or QUEUED
+         Store-->>Service: Durable job
+         Queue-->>Worker: run_enrichment(job_id)
+      end
+
       Service-->>Handler: Durable job
       Handler-->>Prompt: 202 Accepted\nLocation: /obsforge/jobs/{job_id}
 
@@ -329,22 +341,26 @@ On shutdown, the worker closes the database-session dependency and removes those
 It creates an ``EnrichmentJobService`` backed by ``EnrichmentJobStore`` and performs these steps.
 
 #. Mark the durable job ``EXECUTING``.
-#. Call ``enrich_visit`` with the durable ``job_id``, database session, and worker context to publish the outputs and mark the job ``COMPLETED`` together.
+#. Call ``enrich_visit`` with the durable ``job_id``, database session, and worker context to write the outputs.
+#. After the output transaction commits, mark the durable job ``COMPLETED`` in a separate transaction.
 #. Mark the durable job ``ERROR`` with an error code and message if enrichment fails permanently, retries are exhausted, or the arq job is cancelled.
 
 ``enrich_visit`` is the worker hook that retrieves and persists the ObsCore, Visit, and VisitDetector outputs.
 It loads the stored ``registration_payload`` for the durable job, validates it as ``VisitRegistration``, and builds both ``DaxObsCoreAdapter`` and ``ButlerAdapter`` from the worker context.
-The ObsCore adapter selects the registered ``visit_image`` UUIDs and constrains ``lsst.dax.obscore`` to those datasets.
+The ObsCore adapter selects the UUIDs for the configured ObsCore dataset type and constrains the Butler query by those UUIDs and by the registered instrument and visit.
 
 The Butler adapter requires exactly one ``visit_table`` UUID and one ``visit_detector_table`` UUID in the registration payload.
-It creates a Butler from the worker's labeled Butler factory, resolves each UUID with ``get_dataset``, verifies the expected dataset type and instrument, and loads the corresponding Astropy table with ``get``.
+It creates a Butler from the worker's labeled Butler factory, resolves each UUID with ``get_dataset``, checks the dataset type and the instrument in the Butler data ID, and loads the corresponding Astropy table with ``get``.
 The adapter selects the row in ``visit_table`` whose ``visitId`` matches the registered visit and all matching rows in ``visit_detector_table``.
-A missing or duplicate registration, unresolved UUID, dataset-type or instrument mismatch, invalid table, missing Visit row, or missing VisitDetector rows is a permanent validation error.
-Those errors propagate to ``run_enrichment``, which records the durable job as ``ERROR`` with the exception class and diagnostic message.
+The attempt fails before writing any output if dataset cardinality is incorrect, a UUID cannot be resolved, a dataset type or instrument differs from the registration, a table is invalid, or a required row is missing.
+The adapter also rejects multiple matching Visit rows or repeated detector identities.
+``run_enrichment`` records the durable job as ``ERROR`` with the exception class and diagnostic message.
 
-After validation, ``EnrichmentJobStore`` starts a retryable PostgreSQL transaction, locks the job row, and verifies that the job is still ``EXECUTING``.
-Within that transaction, ``EnrichmentOutputStore`` upserts the Visit row, its VisitDetector rows, and all ObsCore rows, and ``EnrichmentJobStore`` sets the phase to ``COMPLETED``.
-The output writes and phase transition commit or roll back together.
+After fetching and validating the records, the worker sets the ObsCore links using the verified Visit's ``instrument`` and ``visitId``.
+``EnrichmentOutputStore.write`` starts a PostgreSQL transaction and upserts the Visit first, then its detector rows, then the linked ObsCore rows.
+A write failure rolls back all three sets of changes, including updates to existing rows.
+On a retryable database error, Safir retries the whole output transaction with the fetched and linked records already in memory.
+Committed output can become visible before the separate ``COMPLETED`` phase update.
 
 
 .. rst-class:: technote-wide-content mermaid-wide-content
@@ -375,25 +391,25 @@ The output writes and phase transition commit or roll back together.
       Hook->>Store: Load durable job
       Store-->>Hook: registration_payload
       Hook->>ObsAdapter: iter_visit_records(registration)
-      ObsAdapter->>Butler: Query visit_image UUIDs
+      ObsAdapter->>Butler: Query by dataset UUIDs, instrument, and visit
       Butler-->>ObsAdapter: ObsCore source records
       ObsAdapter-->>Hook: ObsCoreUpsert records
       Hook->>VisitAdapter: fetch_visit_records(registration)
       VisitAdapter->>Butler: Resolve and load table UUIDs
       Butler-->>VisitAdapter: Astropy tables
       VisitAdapter-->>Hook: VisitUpsert and VisitDetectorUpsert records
-      Note over Hook,VisitAdapter: Validate all records before writing
+      Note over Hook,VisitAdapter: Validate all records and prepare the ObsCore links
 
       alt Enrichment succeeds
-         Hook->>Store: complete_with_outputs(job_id, Visit, VisitDetector, ObsCore)
-         Store->>ObsDB: Begin transaction, lock job row, and verify EXECUTING
-         Store->>Output: write_in_transaction(Visit, VisitDetector, ObsCore)
-         Output->>ObsDB: Upsert enrichment outputs
-         Output-->>Store: Outputs written in the open transaction
-         Store->>ObsDB: Set job phase to COMPLETED
-         Store->>ObsDB: Commit outputs and phase together
-         Store-->>Hook: COMPLETED job
-         Hook-->>Task: COMPLETED job
+         Hook->>Output: write(Visit, VisitDetector, linked ObsCore)
+         Output->>ObsDB: Begin output transaction
+         Output->>ObsDB: Upsert Visit, then VisitDetector, then ObsCore
+         Output->>ObsDB: Commit output transaction
+         Output-->>Hook: Outputs committed
+         Hook-->>Task: Return after output commit
+         Task->>Service: mark_completed(job_id)
+         Service->>Store: Set COMPLETED in a separate transaction
+         Store-->>Service: COMPLETED job
          Task-->>Arq: Complete arq job
       else Permanent failure, retries exhausted, or arq cancellation
          Task->>Service: mark_failed(job_id, error_code, error_message)
@@ -404,7 +420,7 @@ The output writes and phase transition commit or roll back together.
 
 
 ``run_enrichment`` supports arq's explicit ``Retry`` signal for failures classified as transient by an enrichment component.
-Other exceptions are treated as permanent and immediately recorded as ``ERROR``.
+Exceptions that reach the worker outside this retry path are recorded as ``ERROR``.
 The durable job remains ``EXECUTING`` while arq owns the retry sequence, unless a later attempt succeeds and marks it ``COMPLETED`` or the final attempt fails and marks it ``ERROR``.
 The worker compares arq's ``job_try`` value in the worker context with the configured enrichment retry limit.
 If the retryable failure happens before the final configured attempt, ``run_enrichment`` re-raises arq's ``Retry`` exception so that arq can schedule the next attempt.
@@ -458,8 +474,11 @@ These endpoints use a new scope, ``write:obsforge``, to control access to the re
 
 The registration endpoint accepts the ``VisitRegistration`` request body described above and returns a serialized enrichment job.
 The request creates a durable job when PostgreSQL has no job for that ``instrument`` and ``visit`` pair, or returns the existing job for duplicate registrations.
-If the stored job does not already have an arq transport job, ObsForge enqueues ``run_enrichment(job_id)`` and transitions the durable phase to ``QUEUED`` before returning.
-If the stored job is ``ERROR``, ObsForge enqueues a new arq transport job, replaces the stored ``arq_job_id``, clears the previous failure fields, and transitions the durable phase back to ``QUEUED`` before returning.
+ObsForge enqueues a ``PENDING`` or ``QUEUED`` job that has no arq transport ID.
+To retry a job in ``ERROR``, post the full corrected payload with the same ``instrument`` and ``visit``.
+ObsForge saves the replacement payload and ``day_obs``, clears the previous error, execution timestamps, and arq ID, and queues another attempt under the original job ID.
+For ``MissingObsCoreDatasetError``, include at least one dataset of the configured ObsCore type.
+For ``ButlerDatasetCardinalityError``, include exactly one UUID for each of ``visit_table`` and ``visit_detector_table``.
 
 The response includes a ``Location`` header pointing to the job resource:
 
@@ -533,6 +552,7 @@ If the durable job is unknown, the job has no arq transport identifier, or arq c
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 With ``?purge=true``, DELETE removes a job in ``COMPLETED`` or ``ERROR`` phase and its visit metadata.
+Purge returns ``204 No Content`` after the deletion commits, ``409 Conflict`` for an active job, and ``404 Not Found`` for an unknown or already purged job.
 
 
 The ObsCore table
@@ -596,29 +616,27 @@ The ``ObsCoreUpsert`` Pydantic model contains all the fields that ObsForge write
 
 ``SerializedObsCore`` represents the full ObsCore record returned by storage.
 
-ObsCore records are retrieved from the ObsForge ObsCore adapter and inserted into the ``ivoa.ObsCore`` table in ObsDB by the enrichment workflow when an observation is registered.
+The enrichment worker upserts the records into ``ivoa.ObsCore`` by ``obs_id``.
 
 
 The ObsCore adapter
 -------------------
 
-The enrichment workflow uses the ObsCore adapter to retrieve ObsCore records from the Butler and insert them into the ``ivoa.ObsCore`` table in ObsDB as part of the enrichment process.
+The enrichment workflow uses the ObsCore adapter to retrieve records from Butler for ``ivoa.ObsCore``.
 
 The ``ObscoreExporter.iter_records()`` method was added to ``lsst.dax.obscore`` as a public interface to iterate over ObsCore records as Python objects.
 
-ObsForge uses the ``prompt.yaml`` configuration to build an ``ObscoreExporter`` instance in the worker context.
-For a given observation, ObsForge selects ``visit_image`` datasets from the registration payload and uses their UUIDs to constrain the Butler query.
+The worker loads the exporter configuration at startup, and the adapter constructs an ``ObscoreExporter`` for each export.
+For each observation, the adapter selects dataset UUIDs in the registration payload that match ``OBSFORGE_OBSCORE_DATASET_TYPE``.
 
 ObsForge applies the following query-specific changes to a deep copy of the exporter configuration:
 
-- Select only the ``visit_image`` dataset type.
-- Set its ``obs_id`` formatter to ``{id}``, using the globally unique Butler dataset UUID as the primary key of the ``ivoa.ObsCore`` table.
-- Add a dataset-ID constraint containing only the matching UUIDs from the registration payload.
+- Select only the configured dataset type, ``visit_image`` for the workflow described here.
+- Set its ``obs_id`` formatter to ``{id}``, using the globally unique Butler dataset UUID as the primary key of ``ivoa.ObsCore``.
+- Constrain the Butler query by the selected UUIDs and the registered instrument and visit dimensions.
 
 The resulting records retain the Rubin extra columns produced by the exporter, including ``lsst_visit``, ``lsst_detector``, ``lsst_filter``, ``lsst_band``, ``lsst_patch``, and ``lsst_tract``.
-The current design does not define a database relationship or logical join between ObsCore and Visit.
 
-The ObsCore adapter is hooked in the worker's ``enrich_visit()`` function.
 
 The Visit and VisitDetector tables
 ==================================
@@ -626,8 +644,7 @@ The Visit and VisitDetector tables
 The ObsDB Visit and VisitDetector tables use the ``visit_table`` and ``visit_detector_table`` Butler datasets as their ingestion sources.
 Prompt Publication includes the UUID of each dataset in the Visit registration payload, and ``ButlerAdapter`` loads those exact datasets from the configured ``prompt`` Butler repository.
 
-The columns documented below are the public schemas exposed to users through TAP.
-They are derived from the Data Preview 2 SDM schemas for `Visit <https://sdm-schemas.lsst.io/dp2.html#Visit>`_ and `VisitDetector <https://sdm-schemas.lsst.io/dp2.html#VisitDetector>`_, respectively; they are not intended to enumerate every column present in the Butler source datasets.
+The column lists below describe the TAP-facing schema design derived from the Data Preview 2 SDM schemas for `Visit <https://sdm-schemas.lsst.io/dp2.html#Visit>`_ and `VisitDetector <https://sdm-schemas.lsst.io/dp2.html#VisitDetector>`_.
 
 .. note::
    The current ``visit_detector_table`` dataset does not contain three columns defined by the SDM VisitDetector schema:
@@ -642,14 +659,43 @@ They are derived from the Data Preview 2 SDM schemas for `Visit <https://sdm-sch
 Detector batch upserts preserve input ordering and reject duplicate identities before issuing SQL.
 During enrichment, ``EnrichmentOutputStore`` invokes the stores' transaction-aware methods so Visit, VisitDetector, and ObsCore outputs commit or roll back together.
 
-.. csv-table:: Visit table columns
+.. csv-table:: TAP Visit fields
    :file: ./visit_columns.csv
    :header-rows: 1
 
 
-.. csv-table:: VisitDetector table columns
+.. csv-table:: TAP VisitDetector fields
    :file: ./visit_detector_columns.csv
    :header-rows: 1
+
+
+
+Joining Visit and VisitDetector
+-------------------------------
+
+- ``Visit`` uses ``(instrument, visitId)`` as its primary key and enforces uniqueness on ``(instrument, visitId)``.
+- ``VisitDetector`` uses ``(instrument, visitId, detectorId)`` as its primary key and references ``Visit(instrument, visitId)``. 
+
+Different instruments can share numeric visit and detector IDs, so queries that join the Visit tables use both ``instrument`` and ``visitId``.
+
+.. code-block:: sql
+
+   SELECT v.instrument, v.visitId, vd.detectorId, vd.seeing
+   FROM Visit AS v
+   JOIN VisitDetector AS vd USING (instrument, visitId);
+
+
+Joining ObsCore and Visit
+-------------------------
+
+Enrichment sets ``ivoa.ObsCore.instrument`` and ``ivoa.ObsCore.visitId`` from the verified Visit record.
+The composite foreign key references ``Visit(instrument, visitId)``, and a non-unique index on the ObsCore pair supports lookups.
+
+.. code-block:: sql
+
+   SELECT o.obs_id, v.visitId
+   FROM ivoa.ObsCore AS o
+   JOIN Visit AS v USING (instrument, visitId);
 
 
 Telemetry summary tables
@@ -899,7 +945,7 @@ Appendix A: Atomic phase transitions
 Job phase transitions are triggered by the registration handler and the worker code, and are subject to the following workflow rules:
 
 - Update ``PENDING -> QUEUED`` after first-time registration. Repeated or late ``mark_queued`` calls return ``QUEUED``, ``EXECUTING``, ``COMPLETED``, or ``ERROR`` jobs unchanged so they cannot regress active or terminal work.
-- Update ``ERROR -> QUEUED`` when duplicate registration is used as a user-facing retry. Registration refreshes the stored payload and ``day_obs``, clears the old ``arq_job_id`` and failure timestamps, and then stores the new ``arq_job_id`` after enqueueing.
+- Update ``ERROR -> QUEUED`` when a caller resubmits a failed registration. Replace the stored payload and ``day_obs`` and clear the previous error, execution timestamps, and arq ID in the same transaction. Store the new arq ID after enqueueing.
 - Update ``PENDING | QUEUED -> EXECUTING``; return unchanged if already ``EXECUTING``; reject ``COMPLETED`` and ``ERROR``.
 - Update ``EXECUTING -> COMPLETED``; return unchanged if already ``COMPLETED``; reject all other phases.
 - Update ``PENDING | QUEUED | EXECUTING -> ERROR``; return unchanged if already ``ERROR``; reject ``COMPLETED``.
@@ -966,7 +1012,7 @@ This section describes the ObsCore columns as implemented in ObsForge.
 Mandatory ObsCore columns for ObsTAP
 ------------------------------------
 
-Mandatory ObsCore columns in the ``ivoa.ObsCore`` table. 
+Mandatory ObsCore columns in the ``ivoa.ObsCore`` table.
 
 .. csv-table:: ObsCore fields for ObsTAP
    :file: ./obscore_columns.csv
@@ -977,8 +1023,8 @@ Observation information
 ^^^^^^^^^^^^^^^^^^^^^^^
 
 - ``dataproduct_type`` - Data product (file content) primary type. E.g. ``image`` for Prompt Processing visit-images. 
-- ``dataproduct_subtype`` 	Data product specific type. Added here to distinguish between different types of data products. E.g. ``lsst.visit_image`` for Prompt Processing preliminary visit-images.
-- ``calib_level`` - Calibration level of the observation: in {0, 1, 2, 3, 4}. E.g. ``2`` for Prompt Processing ``visit_image`` since they are calibrated data products.
+- ``dataproduct_subtype`` - Data product specific type. For example, ``lsst.visit_image`` identifies visit images from Prompt Processing.
+- ``calib_level`` - Calibration level of the observation, in {0, 1, 2, 3, 4}. The calibrated ``visit_image`` uses level ``2``.
 
 Target information
 ^^^^^^^^^^^^^^^^^^
@@ -1063,6 +1109,7 @@ Extra columns in the ObsCore table.
 - ``lsst_filter`` - Physical filter designation.
 - ``lsst_band`` - Abstract filter band designation.
 - ``lsst_patch`` and ``lsst_tract`` - Nullable coadd skymap hierarchy identifiers retained from the exporter schema.
+- ``instrument`` and ``visitId`` - Nullable components of the foreign key to the Visit associated with the observation.
 
 Appendix C: ObsDB Telemetry summary tables
 ==========================================
