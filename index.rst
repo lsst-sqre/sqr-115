@@ -5,8 +5,6 @@ ObsForge: a metadata enrichment service for Rubin Observatory observations
 Overview
 ========
 
-ObsForge is a metadata enrichment service for Rubin Observatory observations.
-
 The ObsForge enrichment workflow operates on Prompt Processing visits, the first data products released by Rubin Observatory after an observation is taken.
 These visits are subject to an 80-hour embargo period and are released by the Prompt Publication service once the embargo expires.
 When a visit is released, the Prompt Publication service sends a notification to ObsForge, which triggers the enrichment workflow.
@@ -101,9 +99,10 @@ The Visit and telemetry association will link telemetry data to the correspondin
 
 
 A simplified diagram of the ObsDB data model is shown below.
+The worker uses the job’s registered (instrument, visit) to select the corresponding visit through Butler. 
 Enrichment links ObsCore and VisitDetector rows to their corresponding Visit.
 The dashed line shows the planned association for ``scheduler.observatory_state`` and illustrates how future telemetry tables can link to Visit.
-Each Visit can be associated with many telemetry rows, and each telemetry row can reference one Visit through the nullable ``(instrument, visitId)`` pair.
+Each Visit can be associated with many telemetry rows, and each telemetry row can reference one Visit.
 
 .. mermaid::
    :caption: Simplified diagram of the ObsDB data model
